@@ -185,7 +185,7 @@
             }
         };
 
-        // FUNGSI UNDUH FOTO ABSENSI SEBAGAI PDF POTRAIT
+        // FUNGSI UNDUH FOTO ABSENSI SEBAGAI PDF POTRAIT (~400 KB, TANPA KETERANGAN TEKS)
         window.downloadAbsensiPdf = async function(laporanId) {
             try {
                 if (!window.jspdf || !window.jspdf.jsPDF) {
@@ -203,11 +203,8 @@
                 }
 
                 const { jsPDF } = window.jspdf;
-                const doc = new jsPDF({
-                    orientation: 'portrait',
-                    unit: 'mm',
-                    format: 'a4'
-                });
+                const TARGET_MAX_BYTES = 400 * 1024; // Batas maksimal 400 KB (409.600 bytes)
+                const TARGET_MIN_BYTES = 380 * 1024; // Target mendekati 400 KB
 
                 const loadImage = (src) => new Promise((resolve, reject) => {
                     const img = new Image();
@@ -216,36 +213,99 @@
                     img.src = src;
                 });
 
-                for (let i = 0; i < absensiUrls.length; i++) {
-                    if (i > 0) {
-                        doc.addPage('a4', 'portrait');
+                const loadedImages = await Promise.all(absensiUrls.map(url => loadImage(url)));
+
+                // Helper menyusun halaman PDF potrait murni berisi foto tanpa teks keterangan
+                const buildPdfWithScaleAndQuality = (scaleFactor, jpegQuality) => {
+                    const doc = new jsPDF({
+                        orientation: 'portrait',
+                        unit: 'mm',
+                        format: 'a4'
+                    });
+
+                    for (let i = 0; i < loadedImages.length; i++) {
+                        if (i > 0) {
+                            doc.addPage('a4', 'portrait');
+                        }
+
+                        const img = loadedImages[i];
+                        const canvas = document.createElement('canvas');
+                        const targetW = Math.max(200, Math.round(img.width * scaleFactor));
+                        const targetH = Math.max(200, Math.round(img.height * scaleFactor));
+                        canvas.width = targetW;
+                        canvas.height = targetH;
+
+                        const ctx = canvas.getContext('2d');
+                        ctx.fillStyle = '#FFFFFF';
+                        ctx.fillRect(0, 0, targetW, targetH);
+                        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+                        const encodedJpeg = canvas.toDataURL('image/jpeg', jpegQuality);
+
+                        // Penempatan foto proporsional memenuhi kertas A4 Potrait (210 x 297 mm) tanpa header teks
+                        const pageWidth = 210;
+                        const pageHeight = 297;
+                        const margin = 3;
+                        const maxWidth = pageWidth - margin * 2;
+                        const maxHeight = pageHeight - margin * 2;
+                        const ratio = Math.min(maxWidth / img.width, maxHeight / img.height);
+
+                        const renderWidth = img.width * ratio;
+                        const renderHeight = img.height * ratio;
+                        const posX = (pageWidth - renderWidth) / 2;
+                        const posY = (pageHeight - renderHeight) / 2;
+
+                        doc.addImage(encodedJpeg, 'JPEG', posX, posY, renderWidth, renderHeight);
                     }
 
-                    doc.setFontSize(12);
-                    doc.setFont(undefined, 'bold');
-                    doc.text('LAMPIRAN FOTO ABSENSI KEGIATAN P2K2', 105, 16, { align: 'center' });
+                    return doc;
+                };
 
-                    doc.setFontSize(9);
-                    doc.setFont(undefined, 'normal');
-                    doc.text(`Nama: ${state.user.nama} (${state.user.nip})`, 15, 25);
-                    doc.text(`Tanggal: ${lap.tanggal} | Lokasi: ${lap.lokasi}`, 15, 30);
+                // Kalibrasi ukuran file PDF agar tepat di kisaran 400 KB
+                let scaleFactor = 1.0;
+                let testDoc = buildPdfWithScaleAndQuality(scaleFactor, 0.92);
+                let byteSize = testDoc.output('arraybuffer').byteLength;
 
-                    const img = await loadImage(absensiUrls[i]);
-                    const maxWidth = 180;
-                    const maxHeight = 242;
-                    const ratio = Math.min(maxWidth / img.width, maxHeight / img.height);
-
-                    const renderWidth = img.width * ratio;
-                    const renderHeight = img.height * ratio;
-                    const posX = (210 - renderWidth) / 2;
-                    const posY = 36;
-
-                    doc.addImage(absensiUrls[i], 'JPEG', posX, posY, renderWidth, renderHeight);
+                let upscaleTries = 0;
+                while (byteSize < TARGET_MIN_BYTES && upscaleTries < 5) {
+                    scaleFactor *= 1.35;
+                    testDoc = buildPdfWithScaleAndQuality(scaleFactor, 0.95);
+                    byteSize = testDoc.output('arraybuffer').byteLength;
+                    upscaleTries++;
                 }
 
+                let downscaleTries = 0;
+                while (downscaleTries < 5) {
+                    const lowCheck = buildPdfWithScaleAndQuality(scaleFactor, 0.25);
+                    if (lowCheck.output('arraybuffer').byteLength <= TARGET_MAX_BYTES) {
+                        break;
+                    }
+                    scaleFactor *= 0.72;
+                    downscaleTries++;
+                }
+
+                // Binary search kualitas JPEG agar ukuran akhir PDF mendekati 400 KB (<= 400 KB)
+                let lowQ = 0.10;
+                let highQ = 0.98;
+                let bestDoc = buildPdfWithScaleAndQuality(scaleFactor, lowQ);
+
+                for (let step = 0; step < 8; step++) {
+                    const midQ = (lowQ + highQ) / 2;
+                    const candidateDoc = buildPdfWithScaleAndQuality(scaleFactor, midQ);
+                    const candidateBytes = candidateDoc.output('arraybuffer').byteLength;
+
+                    if (candidateBytes <= TARGET_MAX_BYTES) {
+                        bestDoc = candidateDoc;
+                        lowQ = midQ;
+                    } else {
+                        highQ = midQ;
+                    }
+                }
+
+                const finalKb = Math.round(bestDoc.output('arraybuffer').byteLength / 1024);
                 const safeNama = state.user.nama.replace(/[^a-zA-Z0-9]/g, '_');
-                doc.save(`Absensi_P2K2_${lap.tanggal}_${safeNama}.pdf`);
-                showNotification('File PDF Absensi (Potrait) berhasil diunduh!');
+                bestDoc.save(`Absensi_P2K2_${lap.tanggal}_${safeNama}.pdf`);
+                showNotification(`File PDF Absensi berhasil diunduh (${finalKb} KB)!`);
             } catch (err) {
                 console.error('Gagal membuat PDF absensi:', err);
                 showNotification('Gagal mengunduh file PDF absensi.', 'error');
@@ -732,7 +792,7 @@
                 let absensiUrls = [];
                 if (rhkIndex === "1" && absensiInput && absensiInput.files.length > 0) {
                     for (let i = 0; i < absensiInput.files.length; i++) {
-                        const compressedAbsensi = await compressImage(absensiInput.files[i], 900, 0.75);
+                        const compressedAbsensi = await compressImage(absensiInput.files[i], 1600, 0.90);
                         absensiUrls.push(compressedAbsensi);
                     }
                 }
